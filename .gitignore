@@ -1,0 +1,8 @@
+*.exe
+*.pdb
+*.sqlite*
+*.db*
+*.log
+.env
+.env.*
+node_modules/
