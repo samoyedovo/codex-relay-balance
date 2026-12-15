@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { DatabaseSync } from 'node:sqlite';
 import { checkBalance } from './balance.mjs';
+import { openFeeHistory } from './fee-history.mjs';
 
 const maximumBaselineAge = 22000;
 const settlementWindow = 9500;
@@ -14,7 +15,8 @@ export class TurnCharges {
   #balanceSamples = [];
   #turns = new Map();
   #lastCompletion;
-  fee = '';
+
+  get fee() { return this.#lastCompletion?.fee ?? ''; }
 
   constructor(started = Date.now()) {
     this.#started = started;
@@ -32,17 +34,27 @@ export class TurnCharges {
       if (!end && start < now - 14400000) continue;
       let turn = this.#turns.get(row.turn_id);
       if (!turn) {
-        turn = { start, end: 0, baseline: this.#balanceSamples.findLast(s => s.receivedAt < start && start - s.receivedAt <= maximumBaselineAge) };
+        turn = { turnId: row.turn_id, start, end: 0, baseline: this.#balanceSamples.findLast(s => s.receivedAt < start && start - s.receivedAt <= maximumBaselineAge) };
         this.#turns.set(row.turn_id, turn);
       }
       if (row.status === 'inProgress' || turn.end) continue;
       turn.end = end || now;
-      if (row.status !== 'completed' || !row.has_final || end < this.#started || end < (this.#lastCompletion?.end || 0)) continue;
-      this.#lastCompletion = turn;
-      this.fee = turn.baseline ? 'pending' : 'unavailable';
+      if (row.status !== 'completed' || !row.has_final || end < this.#started) continue;
+      turn.replyId = row.final_agent_item_id;
+      turn.fee = turn.baseline ? 'pending' : 'unavailable';
+      if (end >= (this.#lastCompletion?.end || 0)) this.#lastCompletion = turn;
       completed = true;
     }
     return completed;
+  }
+
+  saveFees(save) {
+    for (const turn of this.#turns.values()) {
+      if (turn.replyId && turn.fee && turn.fee !== 'pending' && turn.savedFee !== turn.fee) {
+        save({ turnId: turn.turnId, replyId: turn.replyId, fee: turn.fee });
+        turn.savedFee = turn.fee;
+      }
+    }
   }
 
   sample(reading, requestedAt, receivedAt) {
@@ -51,19 +63,24 @@ export class TurnCharges {
       : null;
     this.#balanceSamples = this.#balanceSamples.filter(s => receivedAt - s.receivedAt <= maximumBaselineAge);
     if (after) this.#balanceSamples.push(after);
-    const turn = this.#lastCompletion;
-    if (!turn?.baseline || turn.settled) return;
+
+    for (const turn of this.#turns.values()) {
+      if (turn.fee && turn.baseline && !turn.settled) this.#settle(turn, reading, after, requestedAt, receivedAt);
+    }
+  }
+
+  #settle(turn, reading, after, requestedAt, receivedAt) {
 
     const before = turn.baseline;
     if (reading.ProviderId && reading.ProviderId !== before.provider) {
-      this.fee = 'unavailable';
+      if (turn.fee === 'pending') turn.fee = 'unavailable';
       turn.settled = true;
       return;
     }
     if ([...this.#turns.values()].some(other => other !== turn && other.start <= receivedAt
       && (!other.end || other.end + 1000 >= before.requestedAt))) {
       if (!turn.lastSampleAt || [...this.#turns.values()].some(other => other !== turn && other.start <= turn.lastSampleAt
-        && (!other.end || other.end + 1000 >= before.requestedAt))) this.fee = 'overlap';
+        && (!other.end || other.end + 1000 >= before.requestedAt))) turn.fee = 'overlap';
       turn.settled = true;
       return;
     }
@@ -72,14 +89,14 @@ export class TurnCharges {
       const difference = after.spent - before.spent;
       if (after.requests > before.requests && difference >= 0) {
         turn.lastSampleAt = receivedAt;
-        this.fee = difference > 0 && difference < 0.000001
+        turn.fee = difference > 0 && difference < 0.000001
           ? '< 0.000001 ' + after.unit
           : amountFormat.format(difference) + ' ' + after.unit;
       }
     }
 
     if (receivedAt >= turn.end + settlementWindow) {
-      if (this.fee === 'pending') this.fee = 'unavailable';
+      if (turn.fee === 'pending') turn.fee = 'unavailable';
       turn.settled = true;
     }
   }
@@ -94,7 +111,7 @@ function desktopHistory(directory) {
   try {
     state = new DatabaseSync(statePath, { readOnly: true, timeout: 200 });
     const turns = history.prepare(
-      "SELECT thread_id, turn_id, started_at, completed_at, status, final_agent_item_id IS NOT NULL AS has_final FROM thread_turns WHERE started_at IS NOT NULL AND (root_turn_id IS NULL OR root_turn_id = turn_id) AND (status = 'inProgress' OR COALESCE(completed_at, started_at) >= ?) ORDER BY started_at, completed_at",
+      "SELECT thread_id, turn_id, started_at, completed_at, status, final_agent_item_id, final_agent_item_id IS NOT NULL AS has_final FROM thread_turns WHERE started_at IS NOT NULL AND (root_turn_id IS NULL OR root_turn_id = turn_id) AND (status = 'inProgress' OR COALESCE(completed_at, started_at) >= ?) ORDER BY started_at, completed_at",
     );
     const thread = state.prepare("SELECT 1 AS desktop FROM threads WHERE id = ? AND originator = 'Codex Desktop' AND source = 'vscode'");
     return cutoff => {
@@ -120,8 +137,18 @@ function watch() {
   let readingInProgress = false;
   let refreshQueued = false;
   let settlementTimers = [];
+  let feeHistory;
 
   const emit = message => console.log(JSON.stringify(message));
+
+  function saveFees() {
+    try {
+      feeHistory ??= openFeeHistory();
+      charges.saveFees(feeHistory.save);
+    } catch {
+      // The separate balance display remains usable if local fee history is unavailable.
+    }
+  }
 
   function pollTurns() {
     const now = Date.now();
@@ -137,6 +164,7 @@ function watch() {
     }
     if (!rows || !charges.observe(rows, now)) return;
     emit({ Kind: 'Fee', Fee: charges.fee });
+    saveFees();
     settlementTimers.forEach(clearTimeout);
     settlementTimers = [2500, 7000, settlementWindow].map(delay => setTimeout(refresh, delay));
     void refresh();
@@ -154,6 +182,7 @@ function watch() {
       pollTurns();
       charges.sample({ ...reading, totals }, requested, Date.now());
       emit({ Kind: 'Balance', ...reading, Fee: charges.fee });
+      saveFees();
     } finally {
       readingInProgress = false;
       if (refreshQueued) {
